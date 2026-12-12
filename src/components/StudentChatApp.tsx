@@ -180,7 +180,7 @@ export function StudentChatApp({
       setClassGroup(groupRes.classGroup);
       setAnnouncements(annRes.announcements);
     } catch (err) {
-      if (err instanceof ApiError && err.code === 'ACCOUNT_DISABLED') {
+      if (err instanceof ApiError && (err.code === 'ACCOUNT_DISABLED' || err.status === 401)) {
         onForcedLogout(err.message);
       }
     } finally {

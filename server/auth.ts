@@ -188,6 +188,9 @@ export function isTrustedRequestOrigin(originHeader: string, hostHeader?: string
   if (process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL') {
     configuredOrigins.push(process.env.APP_URL);
   }
+  if (process.env.FRONTEND_URL) {
+    configuredOrigins.push(process.env.FRONTEND_URL);
+  }
   if (process.env.CORS_ORIGINS) {
     for (const entry of process.env.CORS_ORIGINS.split(',')) {
       if (entry.trim()) configuredOrigins.push(entry.trim());

@@ -17,6 +17,7 @@ async function startServer(): Promise<void> {
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     next();
   });
 
@@ -43,7 +44,7 @@ async function startServer(): Promise<void> {
   app.use(express.json({ limit: '4mb' }));
   app.use(cookieParser());
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, db: getDbHealth() });
+    res.json({ ok: true, db: getDbHealth(), timestamp: Date.now() });
   });
   app.use('/api', csrfCookieGuard);
   app.use('/api', createApiRouter());
@@ -81,7 +82,11 @@ async function startServer(): Promise<void> {
     app.use(vite.middlewares);
   } else {
     app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res) => {
+      if (req.path.startsWith('/api')) {
+        res.status(404).json({ error: 'API endpoint not found.' });
+        return;
+      }
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

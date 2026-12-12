@@ -9,3 +9,6 @@ data/*.db-journal
 *.log
 .env*
 !.env.example
+*.bak
+data/backups/
+

@@ -65,6 +65,7 @@ interface AdminPanelProps {
   settings: AppSettings;
   onUserUpdated: (user: AuthUser) => void;
   onSettingsUpdated: (settings: AppSettings) => void;
+  onForcedLogout?: (message: string) => void;
   onLogout: () => void;
 }
 
@@ -128,10 +129,12 @@ export function AdminPanel({
   settings,
   onUserUpdated,
   onSettingsUpdated,
+  onForcedLogout,
   onLogout,
 }: AdminPanelProps) {
   const [activeTab, setActiveTab] = useState<AdminTab>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   // Confirm Dialog
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
@@ -246,17 +249,28 @@ export function AdminPanel({
     });
   }, [settings]);
 
+  const reportAdminError = useCallback(
+    (err: unknown, fallback: string) => {
+      if (err instanceof ApiError && err.status === 401 && onForcedLogout) {
+        onForcedLogout(err.message);
+        return;
+      }
+      setActionError(err instanceof ApiError ? err.message : fallback);
+    },
+    [onForcedLogout]
+  );
+
   const loadDashboard = useCallback(async () => {
     setStatsLoading(true);
     try {
       const res = await apiFetch<{ stats: AdminDashboardStats }>('/api/admin/dashboard');
       setStats(res.stats);
-    } catch {
-      // Ignore transient errors
+    } catch (err) {
+      reportAdminError(err, 'Failed to load dashboard overview.');
     } finally {
       setStatsLoading(false);
     }
-  }, []);
+  }, [reportAdminError]);
 
   const loadClassGroupData = useCallback(async () => {
     try {
@@ -266,10 +280,10 @@ export function AdminPanel({
       ]);
       setGroupMessages(msgsRes.messages);
       setGroupStudents(stuRes.students.filter((s) => s.status !== 'disabled' && s.status !== 'pending'));
-    } catch {
-      // Ignore
+    } catch (err) {
+      reportAdminError(err, 'Failed to load Class Group data.');
     }
-  }, []);
+  }, [reportAdminError]);
 
   const loadConversations = useCallback(async () => {
     setConvLoading(true);
@@ -278,17 +292,23 @@ export function AdminPanel({
         `/api/admin/conversations?q=${encodeURIComponent(convSearch.trim())}`
       );
       setConversations(res.conversations);
+    } catch (err) {
+      reportAdminError(err, 'Failed to load conversations.');
     } finally {
       setConvLoading(false);
     }
-  }, [convSearch]);
+  }, [convSearch, reportAdminError]);
 
   const loadSelectedConvMessages = useCallback(async (convId: string) => {
-    const res = await apiFetch<{ messages: AdminMessageRecord[] }>(
-      `/api/admin/conversations/${convId}/messages`
-    );
-    setConvMessages(res.messages);
-  }, []);
+    try {
+      const res = await apiFetch<{ messages: AdminMessageRecord[] }>(
+        `/api/admin/conversations/${convId}/messages`
+      );
+      setConvMessages(res.messages);
+    } catch (err) {
+      reportAdminError(err, 'Failed to load conversation messages.');
+    }
+  }, [reportAdminError]);
 
   const loadAllMessages = useCallback(async () => {
     setMsgLoading(true);
@@ -297,10 +317,12 @@ export function AdminPanel({
         `/api/admin/messages?q=${encodeURIComponent(msgSearch.trim())}`
       );
       setAllMessages(res.messages);
+    } catch (err) {
+      reportAdminError(err, 'Failed to load messages.');
     } finally {
       setMsgLoading(false);
     }
-  }, [msgSearch]);
+  }, [msgSearch, reportAdminError]);
 
   const loadAnnouncements = useCallback(async () => {
     try {
@@ -310,20 +332,22 @@ export function AdminPanel({
       ]);
       setAnnouncements(annRes.announcements);
       setAnnStudents(stuRes.students.filter((s) => s.status !== 'disabled' && s.status !== 'pending'));
-    } catch {
-      // Ignore
+    } catch (err) {
+      reportAdminError(err, 'Failed to load announcements.');
     }
-  }, []);
+  }, [reportAdminError]);
 
   const loadAuditLogs = useCallback(async () => {
     setAuditLoading(true);
     try {
       const res = await apiFetch<{ logs: AuditLogRecord[] }>('/api/admin/audit-logs');
       setAuditLogs(res.logs);
+    } catch (err) {
+      reportAdminError(err, 'Failed to load audit logs.');
     } finally {
       setAuditLoading(false);
     }
-  }, []);
+  }, [reportAdminError]);
 
   useEffect(() => {
     realtimeClient.connect();
@@ -385,12 +409,15 @@ export function AdminPanel({
     e.preventDefault();
     setGroupSaving(true);
     setGroupNotice(null);
+    setActionError(null);
     try {
       await saveSettingsPatch({
         groupName: groupNameDraft.trim() || 'Class Group',
         groupImage: groupImageDraft,
       });
       setGroupNotice('Class Group settings updated.');
+    } catch (err) {
+      reportAdminError(err, 'Failed to update Class Group settings.');
     } finally {
       setGroupSaving(false);
     }
@@ -400,27 +427,42 @@ export function AdminPanel({
     e.preventDefault();
     if (!groupInput.trim()) return;
     setGroupNotice(null);
-    await apiFetch('/api/admin/class-group/messages', {
-      method: 'POST',
-      body: JSON.stringify({ content: groupInput.trim(), isPinned: groupPinPost }),
-    });
-    setGroupInput('');
-    setGroupPinPost(false);
-    await loadClassGroupData();
+    setActionError(null);
+    try {
+      await apiFetch('/api/admin/class-group/messages', {
+        method: 'POST',
+        body: JSON.stringify({ content: groupInput.trim(), isPinned: groupPinPost }),
+      });
+      setGroupInput('');
+      setGroupPinPost(false);
+      await loadClassGroupData();
+    } catch (err) {
+      reportAdminError(err, 'Failed to post Class Group message.');
+    }
   }
 
   async function handleTogglePinMessage(messageId: string) {
-    await apiFetch(`/api/admin/messages/${messageId}/pin`, { method: 'POST' });
-    await loadClassGroupData();
-    if (activeTab === 'messages') await loadAllMessages();
+    setActionError(null);
+    try {
+      await apiFetch(`/api/admin/messages/${messageId}/pin`, { method: 'POST' });
+      await loadClassGroupData();
+      if (activeTab === 'messages') await loadAllMessages();
+    } catch (err) {
+      reportAdminError(err, 'Failed to update message pin status.');
+    }
   }
 
   async function handleToggleMemberInGroup(student: AdminStudentRecord) {
-    await apiFetch(`/api/admin/students/${student.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ inClassGroup: !student.inClassGroup }),
-    });
-    await loadClassGroupData();
+    setActionError(null);
+    try {
+      await apiFetch(`/api/admin/students/${student.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ inClassGroup: !student.inClassGroup }),
+      });
+      await loadClassGroupData();
+    } catch (err) {
+      reportAdminError(err, 'Failed to update Class Group membership.');
+    }
   }
 
   async function handleSaveAnnouncement(e: FormEvent) {
@@ -479,11 +521,16 @@ export function AdminPanel({
   }
 
   async function handleTogglePinAnnouncement(ann: AnnouncementRecord) {
-    await apiFetch(`/api/admin/announcements/${ann.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ isPinned: !ann.isPinned }),
-    });
-    await loadAnnouncements();
+    setAnnError(null);
+    try {
+      await apiFetch(`/api/admin/announcements/${ann.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isPinned: !ann.isPinned }),
+      });
+      await loadAnnouncements();
+    } catch (err) {
+      setAnnError(err instanceof ApiError ? err.message : 'Failed to update announcement pin.');
+    }
   }
 
   function requestDeleteAnnouncement(ann: AnnouncementRecord) {
@@ -510,9 +557,12 @@ export function AdminPanel({
     const applySave = async () => {
       setPermSaving(true);
       setPermNotice(null);
+      setActionError(null);
       try {
         await saveSettingsPatch(permDraft);
         setPermNotice('Classroom permissions updated and pushed to active sessions.');
+      } catch (err) {
+        reportAdminError(err, 'Failed to save permissions.');
       } finally {
         setPermSaving(false);
       }
@@ -538,9 +588,12 @@ export function AdminPanel({
     e.preventDefault();
     setGenSaving(true);
     setGenNotice(null);
+    setActionError(null);
     try {
       await saveSettingsPatch(genDraft);
       setGenNotice('Application settings updated.');
+    } catch (err) {
+      reportAdminError(err, 'Failed to save application settings.');
     } finally {
       setGenSaving(false);
     }
@@ -732,6 +785,23 @@ export function AdminPanel({
         </header>
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto">
+          {actionError && (
+            <div
+              role="alert"
+              className="mb-5 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-4 py-2.5 text-sm text-red-700 dark:text-red-300 flex items-center justify-between gap-3"
+            >
+              <span>{actionError}</span>
+              <button
+                type="button"
+                onClick={() => setActionError(null)}
+                aria-label="Dismiss error"
+                className="cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
           {/* 1. DASHBOARD */}
           {activeTab === 'dashboard' && (
             <div className="space-y-6">
@@ -1996,6 +2066,9 @@ export function AdminPanel({
                   setConfirmLoading(true);
                   try {
                     await confirmDialog.onConfirm();
+                    setConfirmDialog(null);
+                  } catch (err) {
+                    reportAdminError(err, 'Action could not be completed.');
                     setConfirmDialog(null);
                   } finally {
                     setConfirmLoading(false);

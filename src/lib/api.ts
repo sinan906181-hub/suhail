@@ -47,11 +47,23 @@ export async function apiFetch<T>(path: string, options: RequestInit = {}): Prom
     headers.set('Authorization', `Bearer ${inMemoryToken}`);
   }
 
-  const res = await fetch(resolveApiUrl(path), {
-    ...options,
-    headers,
-    credentials: 'include',
-  });
+  let res: Response;
+  try {
+    res = await fetch(resolveApiUrl(path), {
+      ...options,
+      headers,
+      credentials: 'include',
+    });
+  } catch {
+    throw new ApiError(
+      0,
+      'Unable to reach the MAGIC CHAT backend server. Make sure the backend service is running and reachable.'
+    );
+  }
+
+  if (res.status === 401 && path !== '/api/auth/login' && path !== '/api/auth/admin/login') {
+    inMemoryToken = null;
+  }
 
   const contentType = res.headers.get('content-type') || '';
   if (contentType.includes('application/json')) {

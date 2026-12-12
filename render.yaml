@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: magic-chat-backend
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    healthCheckPath: /api/health
+    autoDeploy: true
+    disk:
+      name: magic-chat-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "8080"
+      - key: DATABASE_PATH
+        value: /var/data/magic-chat.db
+      - key: UPLOADS_DIR
+        value: /var/data/uploads
+      - key: CORS_ORIGINS
+        value: https://digitalchat-faa.vercel.app
+      - key: ADMIN_EMAIL
+        value: admin@gmail.com
+      - key: ADMIN_PASSWORD
+        sync: false

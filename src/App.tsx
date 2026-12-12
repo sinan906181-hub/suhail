@@ -101,6 +101,8 @@ function MagicChatShell() {
       const meRes = await apiFetch<{ user: AuthUser }>('/api/auth/me').catch(() => null);
       if (meRes?.user) {
         setUser(meRes.user);
+      } else {
+        setAuthToken(null);
       }
     } catch (err) {
       if (err instanceof ApiError) {
@@ -215,6 +217,7 @@ function MagicChatShell() {
         settings={settings}
         onUserUpdated={setUser}
         onSettingsUpdated={setSettings}
+        onForcedLogout={(msg) => handleLogout(msg, '/admin/login')}
         onLogout={() => handleLogout()}
       />
     );

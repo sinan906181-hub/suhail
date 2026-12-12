@@ -126,6 +126,7 @@ function resolveWritableUploadsDir(dbFilePath: string): { uploadsDir: string; pe
 }
 
 const resolvedUploads = resolveWritableUploadsDir(resolvedDb.dbPath);
+export const RESOLVED_DB_PATH = resolvedDb.dbPath;
 export const UPLOADS_DIR = resolvedUploads.uploadsDir;
 export const db = new DatabaseSync(resolvedDb.dbPath);
 
@@ -135,15 +136,18 @@ export function getDbHealth(): {
   studentCount: number;
   persistentDb: boolean;
   persistentUploads: boolean;
+  migrationsApplied: number;
 } {
   const adminRow = db.prepare('SELECT COUNT(*) AS cnt FROM admins').get() as { cnt: number };
   const studentRow = db.prepare('SELECT COUNT(*) AS cnt FROM students').get() as { cnt: number };
+  const migRow = db.prepare('SELECT COUNT(*) AS cnt FROM schema_migrations').get() as { cnt: number };
   return {
     ok: true,
     hasAdmin: adminRow.cnt > 0,
     studentCount: Number(studentRow.cnt),
     persistentDb: resolvedDb.persistentConfigured,
     persistentUploads: resolvedUploads.persistentConfigured,
+    migrationsApplied: Number(migRow.cnt),
   };
 }
 
@@ -295,7 +299,120 @@ db.exec(`
   );
 
   CREATE INDEX IF NOT EXISTS idx_audit_logs_time ON audit_logs(created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS schema_migrations (
+    version TEXT PRIMARY KEY,
+    applied_at INTEGER NOT NULL
+  );
 `);
+
+function getExistingColumns(tableName: string): Set<string> {
+  const rows = db.prepare(`PRAGMA table_info(${tableName})`).all() as { name: string }[];
+  return new Set(rows.map((r) => String(r.name)));
+}
+
+function ensureColumn(tableName: string, columnName: string, definitionSql: string): void {
+  const cols = getExistingColumns(tableName);
+  if (!cols.has(columnName)) {
+    db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${definitionSql}`);
+  }
+}
+
+function createPreMigrationBackup(tag: string): void {
+  try {
+    if (!fs.existsSync(RESOLVED_DB_PATH) || fs.statSync(RESOLVED_DB_PATH).size === 0) return;
+    const backupDir = resolvedDb.persistentConfigured
+      ? path.join(path.dirname(RESOLVED_DB_PATH), 'backups')
+      : path.join(os.tmpdir(), 'magic-chat-backups');
+    if (!fs.existsSync(backupDir)) {
+      fs.mkdirSync(backupDir, { recursive: true });
+    }
+    const backupFile = path.join(backupDir, `pre-migration-${tag}-${Date.now()}.db`);
+    const escaped = backupFile.replace(/'/g, "''");
+    db.exec(`VACUUM INTO '${escaped}'`);
+  } catch (err) {
+    console.warn('[MAGIC CHAT] Pre-migration snapshot skipped:', err);
+  }
+}
+
+interface DbMigration {
+  version: string;
+  apply: () => void;
+}
+
+const MIGRATIONS: DbMigration[] = [
+  {
+    version: '001_initial_schema',
+    apply: () => {
+      // Baseline tables ensured above
+    },
+  },
+  {
+    version: '002_additive_column_guards',
+    apply: () => {
+      ensureColumn('students', 'bio', "TEXT NOT NULL DEFAULT ''");
+      ensureColumn('students', 'can_message', 'INTEGER NOT NULL DEFAULT 1');
+      ensureColumn('students', 'in_class_group', 'INTEGER NOT NULL DEFAULT 1');
+      ensureColumn('students', 'must_change_password', 'INTEGER NOT NULL DEFAULT 0');
+      ensureColumn('students', 'last_seen_at', 'INTEGER');
+      ensureColumn('students', 'last_login_at', 'INTEGER');
+
+      ensureColumn('messages', 'sender_role', "TEXT NOT NULL DEFAULT 'student'");
+      ensureColumn('messages', 'reply_to_id', 'TEXT');
+      ensureColumn('messages', 'attachment_name', 'TEXT');
+      ensureColumn('messages', 'attachment_type', 'TEXT');
+      ensureColumn('messages', 'attachment_data', 'TEXT');
+      ensureColumn('messages', 'reactions_json', "TEXT NOT NULL DEFAULT '{}'");
+      ensureColumn('messages', 'is_pinned', 'INTEGER NOT NULL DEFAULT 0');
+      ensureColumn('messages', 'edited_at', 'INTEGER');
+      ensureColumn('messages', 'read_at', 'INTEGER');
+      ensureColumn('messages', 'deleted_by', 'TEXT');
+
+      ensureColumn('admin_settings', 'allow_private_messaging', 'INTEGER NOT NULL DEFAULT 1');
+      ensureColumn('admin_settings', 'allow_group_messaging', 'INTEGER NOT NULL DEFAULT 1');
+      ensureColumn('admin_settings', 'allow_profile_edit', 'INTEGER NOT NULL DEFAULT 1');
+      ensureColumn('admin_settings', 'allow_message_edit', 'INTEGER NOT NULL DEFAULT 1');
+      ensureColumn('admin_settings', 'allow_message_delete', 'INTEGER NOT NULL DEFAULT 1');
+      ensureColumn('admin_settings', 'allow_file_sharing', 'INTEGER NOT NULL DEFAULT 0');
+      ensureColumn('admin_settings', 'allow_emoji', 'INTEGER NOT NULL DEFAULT 1');
+      ensureColumn('admin_settings', 'allow_read_receipts', 'INTEGER NOT NULL DEFAULT 1');
+      ensureColumn('admin_settings', 'allow_typing_indicator', 'INTEGER NOT NULL DEFAULT 1');
+    },
+  },
+];
+
+function runMigrations(): void {
+  const appliedRows = db.prepare('SELECT version FROM schema_migrations').all() as { version: string }[];
+  const applied = new Set(appliedRows.map((r) => r.version));
+  const pending = MIGRATIONS.filter((m) => !applied.has(m.version));
+
+  if (pending.length === 0) return;
+
+  const hasExistingData =
+    ((db.prepare('SELECT COUNT(*) AS cnt FROM admins').get() as { cnt: number }).cnt || 0) > 0 ||
+    ((db.prepare('SELECT COUNT(*) AS cnt FROM students').get() as { cnt: number }).cnt || 0) > 0;
+
+  if (hasExistingData) {
+    createPreMigrationBackup(pending[0].version);
+  }
+
+  for (const migration of pending) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      migration.apply();
+      db.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)').run(
+        migration.version,
+        Date.now()
+      );
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+}
+
+runMigrations();
 
 // Ensure Class Group virtual conversation record exists
 const groupConv = db.prepare('SELECT id FROM conversations WHERE id = ?').get(CLASS_GROUP_ID);

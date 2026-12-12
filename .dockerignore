@@ -8,3 +8,6 @@ data/*.db-wal
 data/*.db-shm
 data/*.db-journal
 .aistudio
+*.bak
+data/backups/
+
