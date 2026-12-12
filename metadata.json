@@ -1,0 +1,6 @@
+{
+  "name": "MAGIC CHAT",
+  "description": "Private classroom communication platform for administrator-approved students.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
