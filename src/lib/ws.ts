@@ -27,7 +27,14 @@ class RealtimeClient {
   private reconnectTimer: number | null = null;
   private pingTimer: number | null = null;
   private shouldConnect = false;
+  private connected = false;
+  private openedOnce = false;
+  private failedAttempts = 0;
   private retryMs = 1000;
+
+  isConnected(): boolean {
+    return this.connected && this.ws?.readyState === WebSocket.OPEN;
+  }
 
   connect(): void {
     this.shouldConnect = true;
@@ -36,6 +43,7 @@ class RealtimeClient {
 
   disconnect(): void {
     this.shouldConnect = false;
+    this.connected = false;
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -89,6 +97,9 @@ class RealtimeClient {
     this.ws = socket;
 
     socket.onopen = () => {
+      this.connected = true;
+      this.openedOnce = true;
+      this.failedAttempts = 0;
       this.retryMs = 1000;
       if (token) {
         socket.send(JSON.stringify({ type: 'auth', token }));
@@ -113,6 +124,7 @@ class RealtimeClient {
     };
 
     socket.onclose = (evt) => {
+      this.connected = false;
       if (this.pingTimer !== null) {
         window.clearInterval(this.pingTimer);
         this.pingTimer = null;
@@ -120,6 +132,12 @@ class RealtimeClient {
       this.ws = null;
 
       if (evt.code === 4003 || !this.shouldConnect) return;
+
+      this.failedAttempts += 1;
+      if (!this.openedOnce && !apiBase && this.failedAttempts >= 2) {
+        // Serverless hosts (e.g., Vercel) do not support WS upgrades; polling fallback handles updates
+        return;
+      }
 
       const delay = Math.min(this.retryMs, 15_000);
       this.retryMs = Math.min(this.retryMs * 1.6, 15_000);

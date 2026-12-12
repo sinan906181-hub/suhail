@@ -8,7 +8,7 @@ import { AdminPanel } from './components/AdminPanel';
 import { ForcePasswordChangeModal } from './components/ForcePasswordChangeModal';
 import { StudentChatApp } from './components/StudentChatApp';
 import { StudentLoginView } from './components/StudentLoginView';
-import { apiFetch, ApiError, setAuthToken } from './lib/api';
+import { apiFetch, ApiError, checkBackendHealth, setAuthToken } from './lib/api';
 import { applyThemeToDocument, DEFAULT_APP_SETTINGS } from './lib/theme';
 import { realtimeClient } from './lib/ws';
 import type { AppSettings, AuthUser } from './types';
@@ -94,6 +94,12 @@ function MagicChatShell() {
 
   const hydrate = useCallback(async () => {
     try {
+      const health = await checkBackendHealth();
+      if (!health?.ok) {
+        setConnectionError('MAGIC CHAT backend database is currently unavailable.');
+        return;
+      }
+
       const pubRes = await apiFetch<{ settings: AppSettings }>('/api/public/settings');
       setSettings(pubRes.settings);
       setConnectionError(null);

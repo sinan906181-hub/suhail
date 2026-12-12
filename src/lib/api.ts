@@ -19,7 +19,16 @@ export function getAuthToken(): string | null {
   return inMemoryToken;
 }
 
-const rawApiBase = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
+function normalizeApiBase(raw: string): string {
+  let cleaned = raw.trim().replace(/\/+$/, '');
+  if (!cleaned) return '';
+  if (!/^https?:\/\//i.test(cleaned) && !cleaned.startsWith('/')) {
+    cleaned = `https://${cleaned}`;
+  }
+  return cleaned.replace(/\/api$/i, '').replace(/\/+$/, '');
+}
+
+const rawApiBase = normalizeApiBase(import.meta.env.VITE_API_URL || '');
 
 export function resolveApiUrl(path: string): string {
   if (/^https?:\/\//i.test(path)) return path;
@@ -30,10 +39,27 @@ export function resolveApiUrl(path: string): string {
 export function getApiBaseOrigin(): string | null {
   if (!rawApiBase) return null;
   try {
-    return new URL(rawApiBase).toString().replace(/\/+$/, '');
+    return new URL(rawApiBase, window.location.origin).toString().replace(/\/+$/, '');
   } catch {
     return null;
   }
+}
+
+export interface BackendHealthResponse {
+  ok: boolean;
+  db?: {
+    ok: boolean;
+    hasAdmin: boolean;
+    studentCount: number;
+    persistentDb?: boolean;
+    persistentUploads?: boolean;
+    migrationsApplied?: number;
+  };
+  timestamp?: number;
+}
+
+export async function checkBackendHealth(): Promise<BackendHealthResponse> {
+  return apiFetch<BackendHealthResponse>('/api/health');
 }
 
 export async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
@@ -57,7 +83,7 @@ export async function apiFetch<T>(path: string, options: RequestInit = {}): Prom
   } catch {
     throw new ApiError(
       0,
-      'Unable to reach the MAGIC CHAT backend server. Make sure the backend service is running and reachable.'
+      'Unable to reach the MAGIC CHAT backend server. Make sure the Node server is running and reachable.'
     );
   }
 
@@ -82,10 +108,19 @@ export async function apiFetch<T>(path: string, options: RequestInit = {}): Prom
     if (res.status === 404) {
       throw new ApiError(
         404,
-        'Backend API unavailable (HTTP 404). Make sure the Node server is running for this deployment.'
+        rawApiBase
+          ? 'Backend API unavailable (HTTP 404). Verify that the Node server is running and VITE_API_URL points to its root URL.'
+          : 'Backend API unavailable (HTTP 404). Make sure the Node server is running for this deployment.'
       );
     }
     throw new ApiError(res.status, `Server request failed (HTTP ${res.status}). Please try again.`);
+  }
+
+  if (path.startsWith('/api/')) {
+    throw new ApiError(
+      502,
+      'Backend API returned an unexpected non-JSON response. Make sure the Node server is handling /api routes.'
+    );
   }
 
   return (await res.text()) as unknown as T;

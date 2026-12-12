@@ -235,9 +235,19 @@ export function StudentChatApp({
     };
     window.addEventListener('online', handleSync);
     document.addEventListener('visibilitychange', handleSync);
+
+    const pollTimer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      if (!realtimeClient.isConnected()) {
+        fetchSidebarData();
+        refreshActiveConversationSilent();
+      }
+    }, 4500);
+
     return () => {
       window.removeEventListener('online', handleSync);
       document.removeEventListener('visibilitychange', handleSync);
+      window.clearInterval(pollTimer);
     };
   }, [fetchSidebarData, refreshActiveConversationSilent]);
 

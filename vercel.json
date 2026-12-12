@@ -1,7 +1,17 @@
 {
+  "functions": {
+    "api/index.ts": {
+      "includeFiles": "data/**",
+      "maxDuration": 30
+    }
+  },
   "rewrites": [
     {
-      "source": "/((?!api/|ws$|assets/|src/assets/).*)",
+      "source": "/api/(.*)",
+      "destination": "/api?__mc_path=$1"
+    },
+    {
+      "source": "/((?!api(?:/|$)|ws$|assets/|src/assets/).*)",
       "destination": "/index.html"
     }
   ],

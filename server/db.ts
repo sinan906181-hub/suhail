@@ -2,15 +2,23 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 import type { AppSettings, AuditLogRecord, ThemeMode, ThemePresetKey } from '../src/types.ts';
 import { generateId } from './security.ts';
 
 export const CLASS_GROUP_ID = 'class_group_main';
 
+const MODULE_DIR =
+  typeof import.meta.dirname === 'string'
+    ? import.meta.dirname
+    : typeof import.meta.url === 'string' && import.meta.url
+      ? path.dirname(fileURLToPath(import.meta.url))
+      : process.cwd();
+
 function findBundledSeedPath(): string | null {
   const candidates = [
     path.resolve(process.cwd(), 'data', 'magic-chat.db'),
-    path.resolve(import.meta.dirname, '..', 'data', 'magic-chat.db'),
+    path.resolve(MODULE_DIR, '..', 'data', 'magic-chat.db'),
   ];
   for (const candidate of candidates) {
     if (fs.existsSync(candidate) && fs.statSync(candidate).size > 0) {
@@ -49,7 +57,7 @@ function resolveWritableDbPath(): { dbPath: string; persistentConfigured: boolea
   }
 
   const cwdDir = path.resolve(process.cwd(), 'data');
-  const modDir = path.resolve(import.meta.dirname, '..', 'data');
+  const modDir = path.resolve(MODULE_DIR, '..', 'data');
   const bundledDir =
     fs.existsSync(path.join(cwdDir, 'magic-chat.db')) || !fs.existsSync(path.join(modDir, 'magic-chat.db'))
       ? cwdDir
