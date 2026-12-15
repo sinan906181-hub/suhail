@@ -13,6 +13,7 @@ import {
   requireAdmin,
   requireAuth,
   requireStudent,
+  revokeSessionToken,
   setSessionCookie,
   verifyAdminCredentials,
 } from './auth.ts';
@@ -607,7 +608,7 @@ export function createApiRouter(): express.Router {
         : (req.cookies?.['mc_session'] as string | undefined);
 
     if (rawToken) {
-      db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(rawToken));
+      revokeSessionToken(rawToken);
     }
     clearSessionCookie(res, req);
     res.json({ ok: true });
@@ -656,14 +657,22 @@ export function createApiRouter(): express.Router {
     const now = Date.now();
     db.prepare(`
       UPDATE students
-      SET password_hash = ?, must_change_password = 0, updated_at = ?
+      SET password_hash = ?, must_change_password = 0, password_changed_at = ?, updated_at = ?
       WHERE id = ?
-    `).run(newHash, now, ctx.user.id);
+    `).run(newHash, now, now, ctx.user.id);
 
-    db.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash != ?').run(ctx.user.id, ctx.tokenHash);
+    const prevSess = db
+      .prepare('SELECT remember_me FROM sessions WHERE token_hash = ?')
+      .get(ctx.tokenHash) as { remember_me: number } | undefined;
+    const rememberMe = prevSess ? Boolean(prevSess.remember_me) : true;
+
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(ctx.user.id);
+    const rotated = createSession({ userId: ctx.user.id, role: 'student', rememberMe });
+    setSessionCookie(res, req, rotated.token, rememberMe);
 
     res.json({
       ok: true,
+      token: rotated.token,
       user: {
         ...ctx.user,
         mustChangePassword: false,
@@ -717,18 +726,144 @@ export function createApiRouter(): express.Router {
     res.json({ user: updatedUser });
   });
 
-  // Announcements for active/restricted students
-  router.get('/student/announcements', requireAuth, requireStudent, (req: Request, res: Response) => {
-    const me = req.authContext!.user.id;
+  function buildStudentAnnouncements(studentId: string): AnnouncementRecord[] {
     const rows = db
       .prepare('SELECT * FROM announcements ORDER BY is_pinned DESC, created_at DESC LIMIT 40')
       .all() as Record<string, unknown>[];
 
-    const visible = rows
+    return rows
       .map(toAnnouncementRecord)
-      .filter((a) => a.targetScope === 'all' || a.targetStudentIds.includes(me));
+      .filter((a) => a.targetScope === 'all' || a.targetStudentIds.includes(studentId));
+  }
 
-    res.json({ announcements: visible });
+  function buildStudentClassGroupSummary(userId: string, inClassGroup: boolean): ClassGroupSummary | null {
+    if (!inClassGroup) return null;
+
+    const settings = getAppSettings();
+    const memberCount = (
+      db
+        .prepare("SELECT COUNT(*) AS cnt FROM students WHERE status IN ('active', 'restricted') AND in_class_group = 1")
+        .get() as { cnt: number }
+    ).cnt;
+
+    const readRow = db.prepare('SELECT last_read_at FROM group_reads WHERE user_id = ?').get(userId) as
+      | { last_read_at: number }
+      | undefined;
+    const lastReadAt = readRow ? readRow.last_read_at : 0;
+
+    const unreadCount = (
+      db
+        .prepare(`
+          SELECT COUNT(*) AS cnt FROM messages
+          WHERE conversation_id = ? AND is_deleted = 0 AND created_at > ? AND sender_id != ?
+        `)
+        .get(CLASS_GROUP_ID, lastReadAt, userId) as { cnt: number }
+    ).cnt;
+
+    const lastMsg = db
+      .prepare(`
+        SELECT m.content, m.attachment_name, m.created_at, m.sender_role, s.name AS sender_name, a.name AS admin_name
+        FROM messages m
+        LEFT JOIN students s ON s.id = m.sender_id AND m.sender_role = 'student'
+        LEFT JOIN admins a ON a.id = m.sender_id AND m.sender_role = 'admin'
+        WHERE m.conversation_id = ? AND m.is_deleted = 0
+        ORDER BY m.created_at DESC
+        LIMIT 1
+      `)
+      .get(CLASS_GROUP_ID) as
+      | {
+          content: string;
+          attachment_name: string | null;
+          created_at: number;
+          sender_role: string;
+          sender_name: string | null;
+          admin_name: string | null;
+        }
+      | undefined;
+
+    return {
+      id: CLASS_GROUP_ID,
+      name: settings.groupName,
+      image: settings.groupImage,
+      memberCount,
+      unreadCount,
+      lastMessagePreview: lastMsg
+        ? lastMsg.content || (lastMsg.attachment_name ? `Attachment: ${lastMsg.attachment_name}` : '')
+        : null,
+      lastMessageAt: lastMsg ? lastMsg.created_at : null,
+      lastMessageSenderName: lastMsg
+        ? lastMsg.sender_role === 'admin'
+          ? lastMsg.admin_name || 'Administrator'
+          : lastMsg.sender_name || 'Classmate'
+        : null,
+    };
+  }
+
+  function buildStudentConversations(me: string): ConversationSummary[] {
+    const onlineSet = new Set(getOnlineStudentIds());
+    const convRows = db
+      .prepare(`
+        SELECT c.id, c.participant1_id, c.participant2_id, c.last_message_preview, c.last_message_at, c.last_message_sender_id, c.created_at,
+               s.id AS peer_id, s.name AS peer_name, s.username AS peer_username, s.admission_number AS peer_adm,
+               s.avatar_url AS peer_avatar, s.bio AS peer_bio, s.status AS peer_status, s.can_message AS peer_can_message,
+               s.in_class_group AS peer_in_group, s.last_seen_at AS peer_last_seen, s.last_login_at AS peer_last_login,
+               (
+                 SELECT COUNT(*) FROM messages m
+                 WHERE m.conversation_id = c.id
+                   AND m.receiver_id = ?
+                   AND m.status != 'read'
+                   AND m.is_deleted = 0
+               ) AS unread_count
+        FROM conversations c
+        JOIN students s ON s.id = CASE WHEN c.participant1_id = ? THEN c.participant2_id ELSE c.participant1_id END
+        WHERE c.id != ? AND (c.participant1_id = ? OR c.participant2_id = ?)
+        ORDER BY COALESCE(c.last_message_at, c.created_at) DESC
+        LIMIT 60
+      `)
+      .all(me, me, CLASS_GROUP_ID, me, me) as Record<string, unknown>[];
+
+    return convRows.map((row) => {
+      const peerId = String(row.peer_id);
+      const peerStatus = String(row.peer_status) as StudentStatus;
+      return {
+        id: String(row.id),
+        peer: {
+          id: peerId,
+          name: String(row.peer_name),
+          username: String(row.peer_username),
+          admissionNumber: String(row.peer_adm),
+          avatarUrl: row.peer_avatar ? String(row.peer_avatar) : null,
+          bio: row.peer_bio ? String(row.peer_bio) : '',
+          status: peerStatus,
+          canMessage: peerStatus === 'active' && Boolean(row.peer_can_message),
+          inClassGroup: Boolean(row.peer_in_group),
+          online: (peerStatus === 'active' || peerStatus === 'restricted') && onlineSet.has(peerId),
+          lastSeenAt: row.peer_last_seen ? Number(row.peer_last_seen) : null,
+          lastLoginAt: row.peer_last_login ? Number(row.peer_last_login) : null,
+        },
+        lastMessagePreview: row.last_message_preview ? String(row.last_message_preview) : null,
+        lastMessageAt: row.last_message_at ? Number(row.last_message_at) : null,
+        lastMessageSenderId: row.last_message_sender_id ? String(row.last_message_sender_id) : null,
+        unreadCount: Number(row.unread_count || 0),
+        createdAt: Number(row.created_at),
+      };
+    });
+  }
+
+  // Combined student sidebar bootstrap (reduces cold-start fan-out on serverless hosts)
+  router.get('/student/bootstrap', requireAuth, requireStudent, (req: Request, res: Response) => {
+    const me = req.authContext!.user;
+    res.json({
+      conversations: buildStudentConversations(me.id),
+      classGroup: buildStudentClassGroupSummary(me.id, Boolean(me.inClassGroup)),
+      announcements: buildStudentAnnouncements(me.id),
+    });
+  });
+
+  // Announcements for active/restricted students
+  router.get('/student/announcements', requireAuth, requireStudent, (req: Request, res: Response) => {
+    const me = req.authContext!.user.id;
+    res.json({ announcements: buildStudentAnnouncements(me) });
   });
 
   // Classmates directory (active & restricted approved students, never disabled/pending)
@@ -770,71 +905,9 @@ export function createApiRouter(): express.Router {
   // Class Group summary + messages
   router.get('/student/class-group', requireAuth, requireStudent, (req: Request, res: Response) => {
     const me = req.authContext!.user;
-    if (!me.inClassGroup) {
-      res.json({ classGroup: null });
-      return;
-    }
-
-    const settings = getAppSettings();
-    const memberCount = (
-      db
-        .prepare("SELECT COUNT(*) AS cnt FROM students WHERE status IN ('active', 'restricted') AND in_class_group = 1")
-        .get() as { cnt: number }
-    ).cnt;
-
-    const readRow = db.prepare('SELECT last_read_at FROM group_reads WHERE user_id = ?').get(me.id) as
-      | { last_read_at: number }
-      | undefined;
-    const lastReadAt = readRow ? readRow.last_read_at : 0;
-
-    const unreadCount = (
-      db
-        .prepare(`
-          SELECT COUNT(*) AS cnt FROM messages
-          WHERE conversation_id = ? AND is_deleted = 0 AND created_at > ? AND sender_id != ?
-        `)
-        .get(CLASS_GROUP_ID, lastReadAt, me.id) as { cnt: number }
-    ).cnt;
-
-    const lastMsg = db
-      .prepare(`
-        SELECT m.content, m.attachment_name, m.created_at, m.sender_role, s.name AS sender_name, a.name AS admin_name
-        FROM messages m
-        LEFT JOIN students s ON s.id = m.sender_id AND m.sender_role = 'student'
-        LEFT JOIN admins a ON a.id = m.sender_id AND m.sender_role = 'admin'
-        WHERE m.conversation_id = ? AND m.is_deleted = 0
-        ORDER BY m.created_at DESC
-        LIMIT 1
-      `)
-      .get(CLASS_GROUP_ID) as
-      | {
-          content: string;
-          attachment_name: string | null;
-          created_at: number;
-          sender_role: string;
-          sender_name: string | null;
-          admin_name: string | null;
-        }
-      | undefined;
-
-    const summary: ClassGroupSummary = {
-      id: CLASS_GROUP_ID,
-      name: settings.groupName,
-      image: settings.groupImage,
-      memberCount,
-      unreadCount,
-      lastMessagePreview: lastMsg
-        ? lastMsg.content || (lastMsg.attachment_name ? `Attachment: ${lastMsg.attachment_name}` : '')
-        : null,
-      lastMessageAt: lastMsg ? lastMsg.created_at : null,
-      lastMessageSenderName: lastMsg
-        ? lastMsg.sender_role === 'admin'
-          ? lastMsg.admin_name || 'Administrator'
-          : lastMsg.sender_name || 'Classmate'
-        : null,
-    };
-
-    res.json({ classGroup: summary });
+    res.json({
+      classGroup: buildStudentClassGroupSummary(me.id, Boolean(me.inClassGroup)),
+    });
   });
 
   router.get('/student/class-group/messages', requireAuth, requireStudent, (req: Request, res: Response) => {
@@ -1063,57 +1136,7 @@ export function createApiRouter(): express.Router {
   // Private 1-to-1 conversations
   router.get('/student/conversations', requireAuth, requireStudent, (req: Request, res: Response) => {
     const me = req.authContext!.user.id;
-    const onlineSet = new Set(getOnlineStudentIds());
-
-    const convRows = db
-      .prepare(`
-        SELECT c.id, c.participant1_id, c.participant2_id, c.last_message_preview, c.last_message_at, c.last_message_sender_id, c.created_at,
-               s.id AS peer_id, s.name AS peer_name, s.username AS peer_username, s.admission_number AS peer_adm,
-               s.avatar_url AS peer_avatar, s.bio AS peer_bio, s.status AS peer_status, s.can_message AS peer_can_message,
-               s.in_class_group AS peer_in_group, s.last_seen_at AS peer_last_seen, s.last_login_at AS peer_last_login,
-               (
-                 SELECT COUNT(*) FROM messages m
-                 WHERE m.conversation_id = c.id
-                   AND m.receiver_id = ?
-                   AND m.status != 'read'
-                   AND m.is_deleted = 0
-               ) AS unread_count
-        FROM conversations c
-        JOIN students s ON s.id = CASE WHEN c.participant1_id = ? THEN c.participant2_id ELSE c.participant1_id END
-        WHERE c.id != ? AND (c.participant1_id = ? OR c.participant2_id = ?)
-        ORDER BY COALESCE(c.last_message_at, c.created_at) DESC
-        LIMIT 60
-      `)
-      .all(me, me, CLASS_GROUP_ID, me, me) as Record<string, unknown>[];
-
-    const conversations: ConversationSummary[] = convRows.map((row) => {
-      const peerId = String(row.peer_id);
-      const peerStatus = String(row.peer_status) as StudentStatus;
-      return {
-        id: String(row.id),
-        peer: {
-          id: peerId,
-          name: String(row.peer_name),
-          username: String(row.peer_username),
-          admissionNumber: String(row.peer_adm),
-          avatarUrl: row.peer_avatar ? String(row.peer_avatar) : null,
-          bio: row.peer_bio ? String(row.peer_bio) : '',
-          status: peerStatus,
-          canMessage: peerStatus === 'active' && Boolean(row.peer_can_message),
-          inClassGroup: Boolean(row.peer_in_group),
-          online: (peerStatus === 'active' || peerStatus === 'restricted') && onlineSet.has(peerId),
-          lastSeenAt: row.peer_last_seen ? Number(row.peer_last_seen) : null,
-          lastLoginAt: row.peer_last_login ? Number(row.peer_last_login) : null,
-        },
-        lastMessagePreview: row.last_message_preview ? String(row.last_message_preview) : null,
-        lastMessageAt: row.last_message_at ? Number(row.last_message_at) : null,
-        lastMessageSenderId: row.last_message_sender_id ? String(row.last_message_sender_id) : null,
-        unreadCount: Number(row.unread_count || 0),
-        createdAt: Number(row.created_at),
-      };
-    });
-
-    res.json({ conversations });
+    res.json({ conversations: buildStudentConversations(me) });
   });
 
   router.post('/student/conversations', requireAuth, requireStudent, (req: Request, res: Response) => {
@@ -2114,9 +2137,9 @@ export function createApiRouter(): express.Router {
     const now = Date.now();
     db.prepare(`
       UPDATE students
-      SET password_hash = ?, must_change_password = ?, updated_at = ?
+      SET password_hash = ?, must_change_password = ?, password_changed_at = ?, updated_at = ?
       WHERE id = ?
-    `).run(hashPassword(newPassword), mustChangePassword ? 1 : 0, now, id);
+    `).run(hashPassword(newPassword), mustChangePassword ? 1 : 0, now, now, id);
 
     db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
     disconnectUser(id, 'Your password was reset by the administrator. Please log in again.', 'PASSWORD_RESET');
@@ -2870,6 +2893,7 @@ export function createApiRouter(): express.Router {
       );
     }
 
+    let rotatedToken: string | undefined;
     if (typeof body.newPassword === 'string' && body.newPassword.length > 0) {
       if (getEnvAdminPassword().length > 0) {
         res.status(400).json({
@@ -2895,12 +2919,20 @@ export function createApiRouter(): express.Router {
         res.status(400).json({ error: 'Current password is incorrect.' });
         return;
       }
-      db.prepare('UPDATE admins SET password_hash = ?, updated_at = ? WHERE id = ?').run(
+      db.prepare('UPDATE admins SET password_hash = ?, password_changed_at = ?, updated_at = ? WHERE id = ?').run(
         hashPassword(newPassword),
+        now,
         now,
         ctx.user.id
       );
-      db.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash != ?').run(ctx.user.id, ctx.tokenHash);
+      const prevSess = db
+        .prepare('SELECT remember_me FROM sessions WHERE token_hash = ?')
+        .get(ctx.tokenHash) as { remember_me: number } | undefined;
+      const rememberMe = prevSess ? Boolean(prevSess.remember_me) : true;
+      db.prepare('DELETE FROM sessions WHERE user_id = ?').run(ctx.user.id);
+      const rotated = createSession({ userId: ctx.user.id, role: 'admin', rememberMe });
+      setSessionCookie(res, req, rotated.token, rememberMe);
+      rotatedToken = rotated.token;
     }
 
     recordAuditLog({
@@ -2913,6 +2945,7 @@ export function createApiRouter(): express.Router {
     });
 
     res.json({
+      ...(rotatedToken ? { token: rotatedToken } : {}),
       user: {
         ...ctx.user,
         name,

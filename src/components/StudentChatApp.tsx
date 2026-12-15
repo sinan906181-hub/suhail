@@ -171,14 +171,14 @@ export function StudentChatApp({
 
   const fetchSidebarData = useCallback(async () => {
     try {
-      const [convRes, groupRes, annRes] = await Promise.all([
-        apiFetch<{ conversations: ConversationSummary[] }>('/api/student/conversations'),
-        apiFetch<{ classGroup: ClassGroupSummary | null }>('/api/student/class-group'),
-        apiFetch<{ announcements: AnnouncementRecord[] }>('/api/student/announcements'),
-      ]);
-      setConversations(convRes.conversations);
-      setClassGroup(groupRes.classGroup);
-      setAnnouncements(annRes.announcements);
+      const bootRes = await apiFetch<{
+        conversations: ConversationSummary[];
+        classGroup: ClassGroupSummary | null;
+        announcements: AnnouncementRecord[];
+      }>('/api/student/bootstrap');
+      setConversations(bootRes.conversations);
+      setClassGroup(bootRes.classGroup);
+      setAnnouncements(bootRes.announcements);
     } catch (err) {
       if (err instanceof ApiError && (err.code === 'ACCOUNT_DISABLED' || err.status === 401)) {
         onForcedLogout(err.message);

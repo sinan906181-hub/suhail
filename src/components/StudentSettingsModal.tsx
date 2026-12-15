@@ -14,7 +14,7 @@ import {
   User,
   X,
 } from 'lucide-react';
-import { apiFetch, ApiError } from '../lib/api';
+import { apiFetch, ApiError, setAuthToken } from '../lib/api';
 import {
   applyThemeToDocument,
   getUserChatPreferences,
@@ -149,7 +149,7 @@ export function StudentSettingsModal({
 
     setPwdLoading(true);
     try {
-      const res = await apiFetch<{ ok: boolean; user: AuthUser }>('/api/student/change-password', {
+      const res = await apiFetch<{ ok: boolean; user: AuthUser; token?: string }>('/api/student/change-password', {
         method: 'POST',
         body: JSON.stringify({
           currentPassword,
@@ -157,6 +157,9 @@ export function StudentSettingsModal({
           confirmPassword,
         }),
       });
+      if (res.token) {
+        setAuthToken(res.token);
+      }
       onUserUpdated(res.user);
       setCurrentPassword('');
       setNewPassword('');

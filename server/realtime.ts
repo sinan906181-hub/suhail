@@ -1,9 +1,8 @@
 import type { IncomingMessage } from 'node:http';
 import type { Server as HttpServer } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
-import { isTrustedRequestOrigin } from './auth.ts';
+import { isTrustedRequestOrigin, verifySessionToken } from './auth.ts';
 import { CLASS_GROUP_ID, db, getAppSettings } from './db.ts';
-import { hashToken } from './security.ts';
 import type { UserRole } from '../src/types.ts';
 
 interface SocketMeta {
@@ -36,25 +35,29 @@ function parseCookieHeader(cookieHeader: string | undefined): Record<string, str
 
 function verifyTokenForSocket(token: string | null): { userId: string; role: UserRole } | null {
   if (!token) return null;
-  const tokenHash = hashToken(token);
-  const session = db
-    .prepare('SELECT user_id, role, expires_at FROM sessions WHERE token_hash = ?')
-    .get(tokenHash) as { user_id: string; role: UserRole; expires_at: number } | undefined;
-
-  if (!session || session.expires_at <= Date.now()) {
-    return null;
-  }
+  const session = verifySessionToken(token);
+  if (!session) return null;
 
   if (session.role === 'student') {
     const student = db
-      .prepare('SELECT status FROM students WHERE id = ?')
-      .get(session.user_id) as { status: string } | undefined;
+      .prepare('SELECT status, password_changed_at FROM students WHERE id = ?')
+      .get(session.userId) as { status: string; password_changed_at: number | null } | undefined;
     if (!student || (student.status !== 'active' && student.status !== 'restricted')) {
+      return null;
+    }
+    if (Number(student.password_changed_at || 0) > session.issuedAt) {
+      return null;
+    }
+  } else {
+    const admin = db
+      .prepare('SELECT password_changed_at FROM admins WHERE id = ?')
+      .get(session.userId) as { password_changed_at: number | null } | undefined;
+    if (admin && Number(admin.password_changed_at || 0) > session.issuedAt) {
       return null;
     }
   }
 
-  return { userId: session.user_id, role: session.role };
+  return { userId: session.userId, role: session.role };
 }
 
 export function isUserOnline(userId: string): boolean {

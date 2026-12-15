@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { Eye, EyeOff, KeyRound, LogOut } from 'lucide-react';
-import { apiFetch, ApiError } from '../lib/api';
+import { apiFetch, ApiError, setAuthToken } from '../lib/api';
 import type { AuthUser } from '../types';
 
 interface ForcePasswordChangeModalProps {
@@ -36,7 +36,7 @@ export function ForcePasswordChangeModal({
 
     setLoading(true);
     try {
-      const res = await apiFetch<{ ok: boolean; user: AuthUser }>('/api/student/change-password', {
+      const res = await apiFetch<{ ok: boolean; user: AuthUser; token?: string }>('/api/student/change-password', {
         method: 'POST',
         body: JSON.stringify({
           currentPassword,
@@ -44,6 +44,9 @@ export function ForcePasswordChangeModal({
           confirmPassword,
         }),
       });
+      if (res.token) {
+        setAuthToken(res.token);
+      }
       onUpdated(res.user);
     } catch (err) {
       if (err instanceof ApiError) {

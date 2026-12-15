@@ -29,7 +29,7 @@ import {
   UsersRound,
   X,
 } from 'lucide-react';
-import { apiFetch, ApiError } from '../lib/api';
+import { apiFetch, ApiError, setAuthToken } from '../lib/api';
 import { realtimeClient } from '../lib/ws';
 import type {
   AdminConversationItem,
@@ -611,7 +611,7 @@ export function AdminPanel({
 
     setProfSaving(true);
     try {
-      const res = await apiFetch<{ user: AuthUser }>('/api/admin/profile', {
+      const res = await apiFetch<{ user: AuthUser; token?: string }>('/api/admin/profile', {
         method: 'PUT',
         body: JSON.stringify({
           name: profName.trim() || 'Classroom Administrator',
@@ -621,6 +621,9 @@ export function AdminPanel({
           confirmPassword: profConfirmPwd || undefined,
         }),
       });
+      if (res.token) {
+        setAuthToken(res.token);
+      }
       onUserUpdated(res.user);
       setProfCurrentPwd('');
       setProfNewPwd('');

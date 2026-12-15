@@ -145,6 +145,7 @@ export function getDbHealth(): {
   persistentDb: boolean;
   persistentUploads: boolean;
   migrationsApplied: number;
+  statelessSessions: boolean;
 } {
   const adminRow = db.prepare('SELECT COUNT(*) AS cnt FROM admins').get() as { cnt: number };
   const studentRow = db.prepare('SELECT COUNT(*) AS cnt FROM students').get() as { cnt: number };
@@ -156,6 +157,7 @@ export function getDbHealth(): {
     persistentDb: resolvedDb.persistentConfigured,
     persistentUploads: resolvedUploads.persistentConfigured,
     migrationsApplied: Number(migRow.cnt),
+    statelessSessions: Boolean((process.env.SESSION_SECRET || '').trim()),
   };
 }
 
@@ -312,6 +314,11 @@ db.exec(`
     version TEXT PRIMARY KEY,
     applied_at INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS revoked_sessions (
+    token_hash TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL
+  );
 `);
 
 function getExistingColumns(tableName: string): Set<string> {
@@ -385,6 +392,13 @@ const MIGRATIONS: DbMigration[] = [
       ensureColumn('admin_settings', 'allow_emoji', 'INTEGER NOT NULL DEFAULT 1');
       ensureColumn('admin_settings', 'allow_read_receipts', 'INTEGER NOT NULL DEFAULT 1');
       ensureColumn('admin_settings', 'allow_typing_indicator', 'INTEGER NOT NULL DEFAULT 1');
+    },
+  },
+  {
+    version: '003_session_revocation_and_password_ts',
+    apply: () => {
+      ensureColumn('admins', 'password_changed_at', 'INTEGER NOT NULL DEFAULT 0');
+      ensureColumn('students', 'password_changed_at', 'INTEGER NOT NULL DEFAULT 0');
     },
   },
 ];
@@ -521,5 +535,7 @@ export function recordAuditLog(params: {
 }
 
 export function cleanupExpiredSessions(): void {
-  db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(Date.now());
+  const now = Date.now();
+  db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(now);
+  db.prepare('DELETE FROM revoked_sessions WHERE expires_at <= ?').run(now);
 }
